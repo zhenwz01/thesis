@@ -1,0 +1,301 @@
+OilPrice.com Article Scraper
+============================
+用途：从GDELT query出的OilPrice URL列表中批量抓取文章正文
+输出：JSONL格式，每行一篇文章，直接对接BERTopic输入
+
+使用方法：
+    python oilprice_scraper.py
+
+依赖安装：
+    pip install requests beautifulsoup4 pandas lxml
+"""
+
+import json
+import re
+import time
+import random
+import logging
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+from pathlib import Path
+
+# ── 配置 ──────────────────────────────────────────────────────────────────────
+
+INPUT_CSV    = "bquxjob_76259d9_19d67e96b6b.csv"
+OUTPUT_JSONL = "articles_raw.jsonl"
+LOG_FILE     = "scraper.log"
+FAILED_CSV   = "failed_urls.csv"
+
+DELAY_MIN    = 1.5
+DELAY_MAX    = 3.5
+TIMEOUT      = 15
+MAX_RETRIES  = 2
+BATCH_SAVE   = 100
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+# 遇到这些段落即截断——文章尾部固定噪音
+TAIL_PATTERNS = [re.compile(p, re.IGNORECASE) for p in [
+    r"^By .+ for Oilprice\.com",
+    r"^More Top Reads From Oilprice\.com",
+    r"^ADVERTISEMENT",
+    r"^Related:",
+    r"^Tags:",
+]]
+
+# 这些出现在正文说明是已删除/错误页面
+DEAD_PAGE_SIGNALS = [
+    "the page you tried to reach is no longer here",
+    "page not found",
+    "404",
+]
+
+# ── 日志 ──────────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger(__name__)
+
+
+# ── 解析函数 ──────────────────────────────────────────────────────────────────
+
+def is_article_url(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    skip = ["/contributors/", "community.oilprice.com", ".amp.html"]
+    return "oilprice.com" in url and not any(s in url for s in skip)
+
+
+def load_done_urls(path: str) -> set:
+    done = set()
+    if not Path(path).exists():
+        return done
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                done.add(json.loads(line.strip())["url"])
+            except Exception:
+                pass
+    log.info(f"断点续传：已完成 {len(done)} 篇")
+    return done
+
+
+def clean_paragraphs(paragraphs: list) -> str:
+    clean = []
+    for p in paragraphs:
+        p = p.strip()
+        if not p:
+            continue
+        if any(pat.match(p) for pat in TAIL_PATTERNS):
+            break
+        clean.append(p)
+    # 额外处理：最后一段如果包含 "By X for Oilprice.com" 就从那里截断
+    if clean:
+        last = clean[-1]
+        m = re.search(r"\n?By .+ for Oilprice\.com.*$", last, re.IGNORECASE)
+        if m:
+            clean[-1] = last[:m.start()].strip()
+            if not clean[-1]:
+                clean.pop()
+    return "\n\n".join(clean)
+
+
+def extract_date(soup) -> str:
+    """
+    OilPrice日期提取策略（按优先级）：
+    1. meta article:published_time（新文章有）
+    2. og:image URL中的日期（格式：/YYYY-MM-DD_xxx.jpg）
+    3. 返回空字符串，由GDELT日期兜底
+    """
+    # 策略1
+    pub = soup.find("meta", property="article:published_time")
+    if pub and pub.get("content"):
+        return pub["content"][:10]
+
+    # 策略2：从og:image URL提取
+    og_img = soup.find("meta", property="og:image")
+    if og_img:
+        m = re.search(r"/(\d{4}-\d{2}-\d{2})_", og_img.get("content", ""))
+        if m:
+            return m.group(1)
+
+    return ""
+
+
+def parse_article(html: str, url: str):
+    soup = BeautifulSoup(html, "lxml")
+
+    # ── 检测已删除页面（返回200但内容是错误页）──
+    page_text_lower = soup.get_text().lower()
+    if any(signal in page_text_lower for signal in DEAD_PAGE_SIGNALS):
+        return None
+
+    # ── 正文：div#article-content（Energy/Crude-Oil等分类）──
+    content_div = soup.find("div", {"id": "article-content"})
+
+    # Latest-Energy-News分类没有#article-content，正文在别处
+    # 用更宽泛的方式：找最长的<p>集群
+    if not content_div:
+        # 尝试找包含最多<p>标签的div
+        candidates = soup.find_all("div", recursive=True)
+        best, best_len = None, 0
+        for div in candidates:
+            ps = div.find_all("p", recursive=False)
+            total_len = sum(len(p.get_text()) for p in ps)
+            if total_len > best_len:
+                best_len = total_len
+                best = div
+        content_div = best
+
+    if not content_div:
+        return None
+
+    paragraphs = [p.get_text() for p in content_div.find_all("p")]
+    text = clean_paragraphs(paragraphs)
+
+    if len(text) < 150:
+        return None
+
+    # ── 标题 ──
+    og_title = soup.find("meta", property="og:title")
+    title = og_title["content"] if og_title else ""
+    if not title:
+        h1 = soup.find("h1")
+        title = h1.get_text().strip() if h1 else ""
+
+    return {
+        "url":   url,
+        "title": title,
+        "text":  text,
+        "date":  extract_date(soup),
+    }
+
+
+def fetch_article(url: str):
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            if r.status_code == 404:
+                return None
+            if r.status_code != 200:
+                raise ValueError(f"HTTP {r.status_code}")
+            return parse_article(r.text, url)
+        except Exception as e:
+            if attempt < MAX_RETRIES:
+                time.sleep(2 * (attempt + 1))
+            else:
+                log.warning(f"失败 [{url}]: {e}")
+                return None
+    return None
+
+
+# ── 主流程 ────────────────────────────────────────────────────────────────────
+
+def scrape_all():
+    log.info(f"读取: {INPUT_CSV}")
+    df = pd.read_csv(INPUT_CSV)
+    df.columns = df.columns.str.strip()
+
+    df_articles = df[df["url"].apply(is_article_url)].drop_duplicates(subset=["url"])
+    log.info(f"有效文章URL: {len(df_articles)} / {len(df)}")
+
+    done_urls = load_done_urls(OUTPUT_JSONL)
+    todo = [
+        (row["url"], str(row.get("article_date", "")))
+        for _, row in df_articles.iterrows()
+        if row["url"] not in done_urls
+    ]
+    log.info(f"待抓取: {len(todo)} 篇")
+
+    if not todo:
+        log.info("全部已完成！")
+        return
+
+    failed  = []
+    success = len(done_urls)
+    total   = len(done_urls) + len(todo)
+
+    with open(OUTPUT_JSONL, "a", encoding="utf-8") as f:
+        for i, (url, gdelt_date) in enumerate(todo):
+            result = fetch_article(url)
+
+            if result:
+                # GDELT日期作为兜底（已知准确）
+                if gdelt_date and gdelt_date != "nan":
+                    result["gdelt_date"] = gdelt_date
+                # 最终使用日期：文章自带 > GDELT日期
+                result["final_date"] = result["date"] or gdelt_date
+                f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                success += 1
+            else:
+                failed.append({"url": url, "gdelt_date": gdelt_date})
+
+            if (i + 1) % BATCH_SAVE == 0:
+                f.flush()
+                log.info(
+                    f"进度 {success}/{total} ({100*success/total:.1f}%) | "
+                    f"累计失败: {len(failed)}"
+                )
+
+            time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+
+    if failed:
+        pd.DataFrame(failed).to_csv(FAILED_CSV, index=False)
+
+    log.info(f"完成：成功 {success} | 失败 {len(failed)}")
+
+
+# ── 后处理：整理为BERTopic输入 ────────────────────────────────────────────────
+
+def prepare_for_bertopic(
+    jsonl_in:  str = OUTPUT_JSONL,
+    jsonl_out: str = "bertopic_input.jsonl",
+):
+    """每行: {"doc": str, "month": "YYYY-MM", "title": str, "url": str}"""
+    count = 0
+    with open(jsonl_in, "r", encoding="utf-8") as fin, \
+         open(jsonl_out, "w", encoding="utf-8") as fout:
+        for line in fin:
+            try:
+                obj  = json.loads(line.strip())
+                text = obj.get("text", "").strip()
+                if len(text) < 150:
+                    continue
+                date_str = obj.get("final_date") or obj.get("gdelt_date") or obj.get("date", "")
+                try:
+                    month = pd.to_datetime(date_str).strftime("%Y-%m")
+                except Exception:
+                    month = ""
+                fout.write(json.dumps({
+                    "doc":   text,
+                    "month": month,
+                    "title": obj.get("title", ""),
+                    "url":   obj.get("url", ""),
+                }, ensure_ascii=False) + "\n")
+                count += 1
+            except Exception:
+                pass
+    log.info(f"BERTopic输入已生成: {jsonl_out}（{count} 篇）")
+
+
+# ── 入口 ──────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    scrape_all()
+    if Path(OUTPUT_JSONL).exists():
+        prepare_for_bertopic()
